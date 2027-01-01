@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.vercel/
+.env*
+# Staff list and Hub data exports stay on this computer
+local/
+*.xlsx
+*.csv
