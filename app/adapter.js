@@ -120,6 +120,10 @@
     if (error) screen("Microsoft sign-in did not start. Try again.", "Try again", signIn);
   }
   async function start() {
+    if (cfg.open) { /* TEMPORARY: sign-in is off (HUB_OPEN=1). Everyone is treated as an owner. */
+      me = { uid: "open", email: "", name: "Open access", rank: 3 };
+      goLive(); ready(); return;
+    }
     const { data: { session } } = await sb.auth.getSession();
     if (!session) { screen("Use your Frame Microsoft 365 account.", "Sign in with Microsoft", signIn); return; }
     const { data, error } = await sb.rpc("me");

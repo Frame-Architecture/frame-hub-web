@@ -3,6 +3,7 @@ import { cpSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } 
 
 const url = process.env.SUPABASE_URL;
 const key = process.env.SUPABASE_PUBLISHABLE_KEY;
+// HUB_OPEN=1 in Vercel skips sign-in (temporary). Remove it and run supabase/temp_open_off.sql to turn sign-in back on.
 if (!url || !key) throw new Error("Set SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY in Vercel.");
 
 // This key ends up in the browser, so refuse the kind that bypasses security rules.
@@ -19,6 +20,6 @@ mkdirSync("dist");
 cpSync("app/ads", "dist/ads", { recursive: true });
 copyFileSync("app/adapter.js", "dist/adapter.js");
 copyFileSync("node_modules/@supabase/supabase-js/dist/umd/supabase.js", "dist/supabase.js");
-writeFileSync("dist/config.js", `window.HUB_CONFIG=${JSON.stringify({ url, key })};\n`);
+writeFileSync("dist/config.js", `window.HUB_CONFIG=${JSON.stringify({ url, key, open: process.env.HUB_OPEN === "1" })};\n`);
 writeFileSync("dist/index.html", page.replace(marker, () => '<script src="supabase.js"></script>\n<script src="config.js"></script>\n<script src="adapter.js"></script>\n' + marker));
 console.log("Built dist/");
