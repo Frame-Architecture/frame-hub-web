@@ -7,6 +7,7 @@ Frame's project, proposal, contact and billing hub. Hosted on Vercel, data in Su
 | `app/index.html` | The Hub page |
 | `app/adapter.js` | Connects the page to sign-in and the database |
 | `supabase/01_hub_schema.sql` | Database tables and access rules |
+| `supabase/05_history.sql` | Edit history table: every save records who changed which fields (admins can read it) |
 | `build.mjs` | Builds the site; Vercel runs it on every push to `main` |
 
 **Never commit** client data, fees, staff lists, passwords or keys. `local/` is ignored for that reason.

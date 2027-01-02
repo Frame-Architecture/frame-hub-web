@@ -16,12 +16,12 @@
   }
 
   /* ---------- reads ---------- */
-  const docSnap = (id, row) => ({ exists: !!row, id, data: () => (row ? clone(row.data) : undefined), metadata: { fromCache: false } });
+  const docSnap = (id, row) => ({ exists: !!row, id, updatedAt: (row && row.updated_at) || null, data: () => (row ? clone(row.data) : undefined), metadata: { fromCache: false } });
   async function readCol(col, limit) {
     let rows = [], total = Infinity;
     while (rows.length < Math.min(total, limit)) {
       const want = Math.min(PAGE, limit - rows.length);
-      const { data, error, count } = await sb.from("docs").select("id,data", { count: "exact" }).eq("col", col).order("id").range(rows.length, rows.length + want - 1);
+      const { data, error, count } = await sb.from("docs").select("id,data,updated_at", { count: "exact" }).eq("col", col).order("id").range(rows.length, rows.length + want - 1);
       if (error) throw fail(error);
       if (count != null) total = count;
       if (!data.length) break;
@@ -30,7 +30,7 @@
     return { docs: rows.map(r => docSnap(r.id, r)), metadata: { fromCache: false } };
   }
   async function readDoc(col, id) {
-    const { data, error } = await sb.from("docs").select("id,data").eq("col", col).eq("id", id).maybeSingle();
+    const { data, error } = await sb.from("docs").select("id,data,updated_at").eq("col", col).eq("id", id).maybeSingle();
     if (error) throw fail(error);
     return docSnap(id, data);
   }
@@ -55,8 +55,51 @@
     document.addEventListener("visibilitychange", () => { if (!document.hidden) fire(); });
   }
 
+  /* ---------- edit history (supabase/05_history.sql) ---------- */
+  /* Each save records the fields that changed. Nested objects are compared field by field;
+     lists record the items added and removed. Who and when are set by the database. */
+  const SKIP = /^updated(\.|$)/;
+  const cap = v => { const j = JSON.stringify(v); return j && j.length > 1500 ? j.slice(0, 1500) + "…" : v; };
+  function flat(o, pre, out, depth) {
+    for (const [k, v] of Object.entries(o || {})) {
+      const key = pre + k;
+      if (v && typeof v === "object" && !Array.isArray(v) && depth < 3 && Object.keys(v).length) flat(v, key + ".", out, depth + 1);
+      else out[key] = v;
+    }
+    return out;
+  }
+  function diff(before, after) {
+    const b = flat(before, "", {}, 0), a = flat(after, "", {}, 0), ch = {};
+    for (const k of new Set([...Object.keys(b), ...Object.keys(a)])) {
+      if (SKIP.test(k)) continue;
+      const x = b[k], y = a[k];
+      if (JSON.stringify(x) === JSON.stringify(y)) continue;
+      if ((x == null || x === "") && (y == null || y === "")) continue;
+      if (Array.isArray(x) && Array.isArray(y)) {
+        const xs = new Set(x.map(v => JSON.stringify(v))), ys = new Set(y.map(v => JSON.stringify(v)));
+        const add = y.filter(v => !xs.has(JSON.stringify(v))).slice(0, 20).map(cap), del = x.filter(v => !ys.has(JSON.stringify(v))).slice(0, 20).map(cap);
+        if (add.length || del.length) ch[k] = { add, del };
+      } else ch[k] = { b: cap(x === undefined ? null : x), a: cap(y === undefined ? null : y) };
+    }
+    return ch;
+  }
+  async function logChange(col, id, action, changes) {
+    if (!Object.keys(changes).length) return;
+    try {
+      const { error } = await sb.from("history").insert({ col, doc_id: id, action, changes, who_name: (me && me.name) || null });
+      if (error) console.warn("History not saved:", error.message);
+    } catch (e) { console.warn("History not saved:", e); }
+  }
+  async function readHistory(col, ids, limit) {
+    const cols = [].concat(col), L = [].concat(ids);
+    const { data, error } = await sb.from("history").select("id,col,doc_id,action,changes,who,who_name,at").in("col", cols).in("doc_id", L).order("at", { ascending: false }).limit(limit || 100);
+    if (error) throw fail(error);
+    return data;
+  }
+
   /* ---------- the page's database ---------- */
   const db = {
+    history: readHistory,
     collection(col) {
       let max = 100000;
       const q = { limit(n) { max = n; return q; }, get: () => readCol(col, max), onSnapshot: (cb, bad) => listen(col, () => readCol(col, max), cb, bad) };
@@ -67,10 +110,18 @@
       const d = {
         get: () => readDoc(col, id),
         onSnapshot: (cb, bad) => listen(col, () => readDoc(col, id), cb, bad),
-        async set(data) {
-          const { error } = await sb.from("docs").upsert({ col, id, data: clone(data) }, { onConflict: "col,id" });
+        /* opts.expect: the updated_at the page loaded. If the record changed since, nothing is
+           saved and the error has code "conflict", with the saved version in e.current. */
+        async set(data, opts) {
+          let before = null;
+          try { const r = await sb.from("docs").select("data,updated_at,updated_by").eq("col", col).eq("id", id).maybeSingle(); if (!r.error) before = r.data; } catch (e) {}
+          if (opts && opts.expect && before && before.updated_at && before.updated_at !== opts.expect)
+            throw Object.assign(new Error("Changed since it was opened"), { code: "conflict", current: { data: clone(before.data), updatedAt: before.updated_at, by: before.updated_by } });
+          const { data: row, error } = await sb.from("docs").upsert({ col, id, data: clone(data) }, { onConflict: "col,id" }).select("updated_at").maybeSingle();
           if (error) throw fail(error, true);
+          logChange(col, id, before ? "update" : "create", diff(before ? before.data : {}, data));
           fire(col);
+          return { updatedAt: (row && row.updated_at) || null };
         },
         async update(part) {
           const s = await readDoc(col, id);
@@ -78,9 +129,12 @@
           return d.set(Object.assign(s.data(), part));
         },
         async delete() {
+          let before = null;
+          try { const r = await sb.from("docs").select("data").eq("col", col).eq("id", id).maybeSingle(); if (!r.error) before = r.data; } catch (e) {}
           const { data, error } = await sb.from("docs").delete().eq("col", col).eq("id", id).select("id");
           if (error) throw fail(error, true);
           if (!data.length && (await readDoc(col, id)).exists) throw fail({ code: "42501", message: "Not allowed" }, true);
+          if (data.length && before) logChange(col, id, "delete", diff(before.data, {}));
           fire(col);
         }
       };
